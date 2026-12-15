@@ -45,7 +45,8 @@ def test_upstream_played_wins() -> None:
     assert merged["UserData"]["Played"] is True
     assert merged["UserData"]["PlaybackPositionTicks"] == 0
     assert cleared is False
-    assert overridden is True
+    # 已看后上游就是 Played=True、位置 0；这是正常状态，不算“覆盖本地”
+    assert overridden is False
 
 
 def test_recent_local_fills_empty_upstream_with_grace() -> None:
@@ -61,7 +62,8 @@ def test_recent_local_fills_empty_upstream_with_grace() -> None:
 def test_stale_local_with_empty_upstream_is_cleared() -> None:
     """用户在极影视里删了观看记录：本地旧记录必须跟着清掉。"""
     item = {"Id": "i1", "RunTimeTicks": 60000000000, "UserData": {"PlaybackPositionTicks": 0}}
-    merged, cleared, overridden = merge_user_data(item, LocalProgress(6000000000, UTC_EPOCH), now=UTC_EPOCH + 60)
+    local = LocalProgress(6000000000, UTC_EPOCH, native_ok=True)
+    merged, cleared, overridden = merge_user_data(item, local, now=UTC_EPOCH + 60)
     assert cleared is True
     assert overridden is False
     assert merged == item
@@ -103,10 +105,44 @@ def test_rewrite_walks_lists_and_keeps_other_fields() -> None:
 
 def test_rewrite_reports_cleared_items() -> None:
     payload = {"Items": [{"Id": "i1", "UserData": {"PlaybackPositionTicks": 0}}]}
-    local = LocalProgress(position_ticks=7000000000, updated_at=UTC_EPOCH)
+    local = LocalProgress(position_ticks=7000000000, updated_at=UTC_EPOCH, native_ok=True)
     cleared: list[str] = []
     rewrite_payload(payload, lambda _: local, now=UTC_EPOCH + 60, on_clear=cleared.append)
     assert cleared == ["i1"]
+
+
+def test_unsynced_local_is_never_cleared() -> None:
+    """原生写入失败/关闭时，本地记录是唯一副本：上游为空也不能清。"""
+    item = {"Id": "i1", "RunTimeTicks": 60000000000, "UserData": {"PlaybackPositionTicks": 0}}
+    local = LocalProgress(6000000000, UTC_EPOCH, native_ok=False)
+    merged, cleared, _ = merge_user_data(item, local, now=UTC_EPOCH + 3600)
+    assert cleared is False
+    assert merged["UserData"]["PlaybackPositionTicks"] == 6000000000
+
+    merged, cleared, _ = merge_user_data(item, LocalProgress(6000000000, UTC_EPOCH, native_ok=True),
+                                         now=UTC_EPOCH + 3600, can_clear=False)
+    assert cleared is False
+    assert merged["UserData"]["PlaybackPositionTicks"] == 6000000000
+
+
+def test_override_callback_carries_upstream_position() -> None:
+    payload = {
+        "Items": [
+            {
+                "Id": "i1",
+                "RunTimeTicks": 60000000000,
+                "UserData": {"PlaybackPositionTicks": 12000000000, "LastPlayedDate": "2030-01-01T00:00:00Z"},
+            }
+        ]
+    }
+    seen: list[tuple[str, object]] = []
+    rewrite_payload(
+        payload,
+        lambda _: LocalProgress(6000000000, UTC_EPOCH, native_ok=True),
+        now=UTC_EPOCH,
+        on_override=lambda item_id, position: seen.append((item_id, position)),
+    )
+    assert seen == [("i1", 12000000000)]
 
 
 def test_collect_runtimes_walks_nested_payload() -> None:

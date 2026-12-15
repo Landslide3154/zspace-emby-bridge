@@ -22,7 +22,7 @@ CREATE TABLE zvideo_playlist (
 CREATE UNIQUE INDEX user_playlist ON zvideo_playlist (user_name, classification_id, collection_id);
 CREATE TABLE zvideo_list (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_name varchar, video_id varchar, collection_id varchar,
-    name varchar, path varchar, duration integer, state tinyint default 1);
+    name varchar, path varchar, duration integer, state tinyint default 1, updated_at datetime);
 CREATE TABLE zvideo_collection (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_name varchar, collection_id varchar, title varchar, updated integer default 0);
 CREATE TABLE zvideo_skip (collection_id varchar, start_time integer, end_time integer);

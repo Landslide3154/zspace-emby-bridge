@@ -44,11 +44,16 @@ class PlaylistWriter(Protocol):
         *,
         audio_index: int | None = None,
         subtitle_index: int | None = None,
+        reset_state: bool = True,
     ) -> WriteResult: ...
 
     def mark_played(self, item: ParsedItem) -> WriteResult: ...
 
+    def mark_unplayed(self, item: ParsedItem) -> WriteResult: ...
+
     def list_skips(self, collection_id: str) -> list[dict]: ...
+
+    def check_schema(self) -> dict: ...
 
 
 def parse_item_id(item_id: str) -> ParsedItem | None:
@@ -81,7 +86,11 @@ class LocalSqliteWriter:
 
     def __init__(self, db_path: str, user_name: str) -> None:
         self._db_path = db_path
-        self._user = _checked(user_name)
+        # local 模式的 SQL 全部是参数化的，这里只要求非空；中文、邮箱、带点号的
+        # 极空间账号名都可以用（之前过严的白名单会让容器启动直接失败）。
+        if not isinstance(user_name, str) or not user_name.strip():
+            raise ValueError("NATIVE_USER 不能为空")
+        self._user = user_name.strip()
 
     def resolve(self, item_id: str) -> ParsedItem | None:
         parsed = parse_item_id(item_id)
@@ -121,6 +130,7 @@ class LocalSqliteWriter:
         *,
         audio_index: int | None = None,
         subtitle_index: int | None = None,
+        reset_state: bool = True,
     ) -> WriteResult:
         if not isinstance(position_seconds, int) or position_seconds < 0:
             return WriteResult(0, "invalid_position")
@@ -129,6 +139,17 @@ class LocalSqliteWriter:
         connection = self._connect()
         try:
             with connection:
+                # 重新播放 / 新会话：把状态从“已看”复位为“观看中”
+                if reset_state and item.video_id:
+                    connection.execute(
+                        "UPDATE zvideo_list SET state = 1 WHERE user_name = ? AND collection_id = ? AND video_id = ?",
+                        (self._user, collection_id, _checked(item.video_id)),
+                    )
+                elif reset_state:
+                    connection.execute(
+                        "UPDATE zvideo_list SET state = 1 WHERE user_name = ? AND collection_id = ?",
+                        (self._user, collection_id),
+                    )
                 meta = self._meta(connection, collection_id, item.video_id)
                 cursor = connection.execute(
                     "UPDATE zvideo_playlist SET play_duration = ?, updated_at = ?,"
@@ -194,12 +215,82 @@ class LocalSqliteWriter:
                         (PLAYED_STATE, now, self._user, collection_id),
                     )
                 connection.execute(
-                    "DELETE FROM zvideo_playlist WHERE user_name = ? AND collection_id = ?",
-                    (self._user, collection_id),
+                    (
+                        "DELETE FROM zvideo_playlist WHERE user_name = ? AND collection_id = ? AND video_id = ?"
+                        if item.video_id
+                        else "DELETE FROM zvideo_playlist WHERE user_name = ? AND collection_id = ?"
+                    ),
+                    (
+                        (self._user, collection_id, _checked(item.video_id))
+                        if item.video_id
+                        else (self._user, collection_id)
+                    ),
                 )
                 return WriteResult(cursor.rowcount, "" if cursor.rowcount else "not_in_library")
         finally:
             connection.close()
+
+    def mark_unplayed(self, item: ParsedItem) -> WriteResult:
+        """标记未看：state 复位为 1，并清掉该条的续播记录。"""
+        collection_id = _checked(item.collection_id)
+        now = _now_text()
+        connection = self._connect()
+        try:
+            with connection:
+                if item.video_id:
+                    cursor = connection.execute(
+                        "UPDATE zvideo_list SET state = 1, updated_at = ?"
+                        " WHERE user_name = ? AND collection_id = ? AND video_id = ?",
+                        (now, self._user, collection_id, _checked(item.video_id)),
+                    )
+                    connection.execute(
+                        "DELETE FROM zvideo_playlist WHERE user_name = ? AND collection_id = ? AND video_id = ?",
+                        (self._user, collection_id, _checked(item.video_id)),
+                    )
+                else:
+                    cursor = connection.execute(
+                        "UPDATE zvideo_list SET state = 1, updated_at = ? WHERE user_name = ? AND collection_id = ?",
+                        (now, self._user, collection_id),
+                    )
+                    connection.execute(
+                        "DELETE FROM zvideo_playlist WHERE user_name = ? AND collection_id = ?",
+                        (self._user, collection_id),
+                    )
+                return WriteResult(cursor.rowcount, "" if cursor.rowcount else "not_in_library")
+        finally:
+            connection.close()
+
+    def check_schema(self) -> dict:
+        """只读检查极影视表结构（升级后可能缺列）；用于 /healthz 与面板告警。"""
+        required = {
+            "zvideo_list": (
+                "id", "user_name", "video_id", "collection_id", "name", "path", "duration", "state", "updated_at",
+            ),
+            "zvideo_playlist": (
+                "id", "user_name", "classification_id", "collection_id", "video_id", "name", "path",
+                "play_duration", "created_at", "updated_at", "video_duration", "audio_index", "subtitle_index",
+            ),
+            "zvideo_collection": ("user_name", "collection_id", "title", "updated"),
+            "zvideo_skip": ("collection_id", "start_time", "end_time"),
+        }
+        missing: list[str] = []
+        connection = None
+        try:
+            connection = self._connect()
+            for table, columns in required.items():
+                existing = {
+                    row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+                }
+                if not existing:
+                    missing.append(table)
+                    continue
+                missing.extend(f"{table}.{column}" for column in columns if column not in existing)
+        except sqlite3.Error as exc:
+            missing.append(f"error:{type(exc).__name__}")
+        finally:
+            if connection is not None:
+                connection.close()
+        return {"ok": not missing, "missing": missing}
 
     def lookup(self, item_ids: list[str]) -> dict[str, dict]:
         """返回每个 item 的片名与文件名，取不到就留空。"""
@@ -351,14 +442,25 @@ class SshSqliteWriter:
         *,
         audio_index: int | None = None,
         subtitle_index: int | None = None,
+        reset_state: bool = True,
     ) -> WriteResult:
         if not isinstance(position_seconds, int) or position_seconds < 0:
             return WriteResult(0, "invalid_position")
         now = _now_text()
         collection_id = _checked(item.collection_id)
         video_clause = f"video_id='{_checked(item.video_id)}'" if item.video_id else "1=1"
+        state_clause = (
+            f" AND video_id='{_checked(item.video_id)}'" if item.video_id else ""
+        )
+        reset_sql = (
+            f"UPDATE zvideo_list SET state=1 WHERE user_name='{self._user}' AND collection_id='{collection_id}'"
+            f"{state_clause};"
+            if reset_state
+            else ""
+        )
         script = (
             "PRAGMA busy_timeout=5000;BEGIN IMMEDIATE;"
+            f"{reset_sql}"
             f"UPDATE zvideo_playlist SET play_duration={position_seconds}, updated_at='{now}'"
             f" WHERE user_name='{self._user}' AND collection_id='{collection_id}';"
             "SELECT 'upd', changes();"
@@ -384,7 +486,25 @@ class SshSqliteWriter:
             f"UPDATE zvideo_list SET state={PLAYED_STATE}, updated_at='{now}'"
             f" WHERE user_name='{self._user}' AND collection_id='{collection_id}'{scope};"
             "SELECT 'mark', changes();"
-            f"DELETE FROM zvideo_playlist WHERE user_name='{self._user}' AND collection_id='{collection_id}';"
+            f"DELETE FROM zvideo_playlist WHERE user_name='{self._user}' AND collection_id='{collection_id}'"
+            f"{scope};"
+            "COMMIT;"
+        )
+        counts = self._counts(script)
+        changed = counts.get("mark", 0)
+        return WriteResult(changed, "" if changed else "not_in_library")
+
+    def mark_unplayed(self, item: ParsedItem) -> WriteResult:
+        now = _now_text()
+        collection_id = _checked(item.collection_id)
+        scope = f" AND video_id='{_checked(item.video_id)}'" if item.video_id else ""
+        script = (
+            "PRAGMA busy_timeout=5000;BEGIN IMMEDIATE;"
+            f"UPDATE zvideo_list SET state=1, updated_at='{now}'"
+            f" WHERE user_name='{self._user}' AND collection_id='{collection_id}'{scope};"
+            "SELECT 'mark', changes();"
+            f"DELETE FROM zvideo_playlist WHERE user_name='{self._user}' AND collection_id='{collection_id}'"
+            f"{scope};"
             "COMMIT;"
         )
         counts = self._counts(script)
@@ -411,6 +531,10 @@ class SshSqliteWriter:
         except RuntimeError:
             return None
         return output.strip() or None
+
+    def check_schema(self) -> dict:
+        # 调试通道不做结构巡检（每次都要连 SSH），面板里会显示“不适用”。
+        return {"ok": True, "missing": [], "skipped": True}
 
     def _counts(self, script: str) -> dict[str, int]:
         output = self._run(script)

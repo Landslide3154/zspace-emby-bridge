@@ -1,0 +1,106 @@
+{
+  "title": "极影视进度桥",
+  "uid": "zspace-emby-bridge",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "tags": ["zspace", "emby", "bridge"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0,
+        "label": "Prometheus"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "原生写入可用",
+      "gridPos": { "x": 0, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "bridge_writer_available", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "1": { "text": "可用" }, "0": { "text": "不可用" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "原生写入开关",
+      "gridPos": { "x": 4, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "bridge_native_enabled", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "1": { "text": "已开启" }, "0": { "text": "已关闭" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] }
+        }
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "本地进度记录",
+      "gridPos": { "x": 8, "y": 0, "w": 4, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "bridge_progress_records", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "最近写库成功",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "bridge_last_native_timestamp", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "dateTimeAsIso" } }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "最近进度上报",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [{ "expr": "bridge_last_progress_timestamp", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "dateTimeAsIso" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "上报与写入速率（/秒）",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "rate(bridge_progress_total[5m])", "legendFormat": "上报", "refId": "A" },
+        { "expr": "rate(bridge_native_written_total[5m])", "legendFormat": "写库成功", "refId": "B" },
+        { "expr": "rate(bridge_native_failed_total[5m])", "legendFormat": "写库失败", "refId": "C" },
+        { "expr": "rate(bridge_played_failed_total[5m])", "legendFormat": "已看回写失败", "refId": "D" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "累计计数",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        { "expr": "bridge_progress_total", "legendFormat": "上报", "refId": "A" },
+        { "expr": "bridge_native_written_total", "legendFormat": "写库成功", "refId": "B" },
+        { "expr": "bridge_native_failed_total", "legendFormat": "写库失败", "refId": "C" },
+        { "expr": "bridge_played_total", "legendFormat": "已看回写", "refId": "D" }
+      ]
+    }
+  ]
+}

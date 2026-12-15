@@ -40,3 +40,20 @@ def test_invalid_port_rejected() -> None:
 def test_threshold_out_of_range_rejected() -> None:
     with pytest.raises(ValueError):
         Settings.from_env({"PLAYED_THRESHOLD": "1.5"})
+
+
+def test_interval_and_grace_reject_negative_or_non_finite() -> None:
+    for name in ("NATIVE_MIN_INTERVAL", "SYNC_GRACE_SECONDS"):
+        for raw in ("-1", "nan", "inf"):
+            with pytest.raises(ValueError):
+                Settings.from_env({name: raw})
+
+
+def test_invalid_log_level_rejected() -> None:
+    with pytest.raises(ValueError):
+        Settings.from_env({"LOG_LEVEL": "TRACE"})
+
+
+def test_user_map_parsed() -> None:
+    settings = Settings.from_env({"NATIVE_USER_MAP": "uid1=user1, uid2=user2,bad,=x,y="})
+    assert settings.native_user_map == {"uid1": "user1", "uid2": "user2"}

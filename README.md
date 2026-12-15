@@ -12,12 +12,17 @@
 
 - **进度双向同步**：电影、电视剧、动画、纪录片，以及自建的其它分类全部覆盖
 - **以极影视为准**：极影视里的记录就是真相，删除会同步（不再把旧进度塞回客户端）
-- **已看同步**：进度过阈值自动标记已看；剧集按集标记，整季标记也不会误伤
+- **已看同步**：进度过阈值自动标记已看；剧集按集标记，整季标记也不会误伤；客户端手动标记已看/未看（`PlayedItems`、`UserData` 写接口上游缺失，由代理补齐）也会落库
+- **重看支持**：新播放会话或进度大幅回退会复位已看状态，重看到阈值重新标记；已看后不再把进度行插回继续观看
+- **本地兜底**：原生写入关闭或失败时本地进度不再被宽限期误清，续播不丢
+- **多账号映射**：`NATIVE_USER_MAP` 可把多个 Emby `user_id` 映射到不同极空间账号
 - **音轨 / 字幕偏好**：把客户端的音轨与字幕选择写回极影视
 - **合集封面兜底**：手动建的合集没设封面时，自动用合集里「第一条」的封面，不用逐个上传
-- **网页控制台**：首次打开设密码；可改上游地址、阈值、写入间隔、开关、日志级别、IP 白名单，即时生效
-- **看得懂**：同步记录显示片名与文件名，可按片名/文件名/collection_id 搜索
-- **可诊断**：一键测试上游连通性、记录「被极影视覆盖 / 被清空」事件、显示正在播放的条目
+- **网页控制台**：首次打开设密码；可改上游地址、阈值、写入间隔、开关、日志级别、IP 白名单（支持 CIDR）、Webhook，即时生效；深浅双主题
+- **看得懂**：同步记录显示片名与文件名、可按片名/文件名/collection_id 搜索并分页；可单条标记已看/未看、写回原生、删除本地记录
+- **可诊断**：一键测试上游连通性、事件时间线、正在播放、实时日志、极影视库结构自检
+- **可维护**：在线下载进度库备份、清理过期事件与时长缓存、定时自清理
+- **可告警**：`WEBHOOK_URL` 配置钉钉/企业微信/飞书机器人，原生写入或已看回写失败时推送
 - **视频流零拷贝**：Range / HEAD / 206 原样透传，4K 拖动不额外占内存
 - **脱敏**：日志里不会出现 token、Authorization、api_key
 
@@ -215,12 +220,14 @@ docker build --build-arg BASE=docker.1ms.run/library/python:3.12-slim \
 | `PLAYED_THRESHOLD` | `0.9` | 已看阈值，面板可改 |
 | `NATIVE_MODE` | `off` | `local`（容器挂库）/ `ssh`（开发机）/ `off` |
 | `NATIVE_DB_PATH` | `/zspace/zsrp/sqlite/zvideo/zvideo.db` | 容器内是 `/zvideo/zvideo.db` |
-| `NATIVE_USER` | 空 | 极空间账号（`zvideo.db` 里的 `user_name`），必填 |
+| `NATIVE_USER` | 空 | 极空间账号（`zvideo.db` 里的 `user_name`），含中文、点号、邮箱均可；用 `NATIVE_USER_MAP` 时可为空 |
+| `NATIVE_USER_MAP` | 空 | 多用户映射，如 `uid1=user1,uid2=user2`；未命中的 user 用 `NATIVE_USER` |
 | `NATIVE_MIN_INTERVAL` | `10` | 写库最小间隔（秒） |
 | `SYNC_GRACE_SECONDS` | `15` | 本地记录宽限期 |
 | `SYNC_STREAM_PREFS` | `true` | 是否同步音轨/字幕偏好 |
 | `COLLECTION_COVER` | `true` | 手动合集没封面时用第一条的封面兜底 |
 | `ADMIN_PASSWORD` | 空 | 预置面板密码；留空则首次打开面板时设置 |
+| `WEBHOOK_URL` | 空 | 告警 Webhook（钉钉/企业微信/飞书机器人），失败按 5 分钟冷却推送 |
 | `ZSPACE_SSH_HOST` / `_PORT` / `_USER` / `ZSPACE_PASS` | 空 | 仅 `NATIVE_MODE=ssh` 时需要（开发机调试通道） |
 
 ## 网页控制台
@@ -228,10 +235,12 @@ docker build --build-arg BASE=docker.1ms.run/library/python:3.12-slim \
 打开 `http://<NAS>:8022/admin`：
 
 1. **首次打开**会要求设置管理密码（至少 6 位，PBKDF2 存库，不入日志）
-2. 登录后可改：**上游地址（即时生效）**、原生写入开关、已看阈值、写库间隔、同步宽限、音轨字幕同步、日志级别、IP 白名单；还能改管理密码、导出 `.env` 片段
-3. 概览页能看到：正在播放的条目、最近同步（片名 + 文件名）、写库计数，以及「被极影视覆盖 / 被清空」事件
-4. 「工具」页支持用片名、文件名或 collection_id 查询条目与片头片尾区间
-5. `/metrics` 提供 Prometheus 文本指标；登录失败 5 次/10 分钟会限流
+2. 登录后可改：**上游地址（即时生效）**、原生写入开关、已看阈值、写库间隔、同步宽限、音轨字幕同步、合集封面兜底、日志级别、IP 白名单（IP/CIDR，拒绝把当前 IP 锁在外面）、Webhook；还能改管理密码、导出 `.env` 片段、下载进度库备份
+3. 概览页能看到：正在播放、最近同步（片名 + 文件名 + 进度）、写库计数、「被极影视覆盖 / 被清空 / 手动已看」事件，以及库结构告警
+4. 「记录」页可按片名/文件名/ID 搜索、分页，并单条标记已看/未看、写回原生进度、删除本地记录
+5. 「工具」页支持用片名、文件名或 collection_id 查询条目与片头片尾区间（`mm:ss` 显示）
+6. 「日志」页可看最近的桥日志；`/metrics` 提供 Prometheus 文本指标（含 writer 可用性与最近写入时间戳）；`docs/grafana-dashboard.json` 可直接导入 Grafana；登录失败 5 次/10 分钟会限流；`/debug/recent` 需要管理员会话
+7. 设置接口与首次设置/登录同样受 IP 白名单保护，写请求要求 `X-Requested-With: fetch`
 
 ## Hills 配置
 
@@ -247,6 +256,10 @@ docker build --build-arg BASE=docker.1ms.run/library/python:3.12-slim \
 | 极影视 App 播 M 分钟后 Hills 重开 | 从 M 开始（以极影视为准） |
 | 极影视里删除观看记录后 Hills 重开 | 进度清零，不再显示旧位置 |
 | 播到 ≥90% 退出 | 极影视显示已看，并从继续观看消失 |
+| 播到 ≥90% 后继续播到片尾 | 不会重新出现进度行；从头重看后状态复位，再到达阈值会重新标记已看 |
+| 在 Hills 里手动标记已看/未看 | 极影视 `zvideo_list.state` 同步变化；`UserData` 写请求不再 404 |
+| 面板关闭「原生进度写入」后播一段再重开 | 本地记录不会被 15 秒宽限期清掉，续播位置保留 |
+| 面板「记录」页搜索并点「写回原生 / 标记已看」 | 极影视库随之更新，浏览器无脚本报错 |
 | 电影 / 电视剧 / 动画 / 纪录片 / 自建分类 | 进度都能写回（日志 `原生进度已写`） |
 | 4K 拖动进度条 | 不卡顿 |
 | 重启容器 / 重启 NAS | 进度都在 |
@@ -273,9 +286,10 @@ sudo sqlite3 'file:/zspace/zsrp/sqlite/zvideo/zvideo.db?mode=ro' \
 
 ## 已知限制
 
-- **单用户**：`NATIVE_USER` 固定一个极空间账号
+- **单管理员**：面板只有一个管理密码；多账号映射（`NATIVE_USER_MAP`）目前只能通过环境变量配置，面板里不提供编辑
 - **片头片尾**：只提供查询（面板与 API），本代理不介入 Hills 的跳过逻辑
-- **极影视升级**可能改表结构，写入会失败并打日志，不会自动改结构
+- **极影视升级**可能改表结构：面板与 `/admin/api/status` 会做只读结构巡检并告警，写入失败会记日志，不会自动改结构
+- **WebSocket**：`/embywebsocket` 与其它前缀的 WebSocket 均返回 1013，不转发
 - 代理不解析视频内容，只处理 JSON 控制面与视频流透传
 
 ## 开发
@@ -293,6 +307,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8022
 | `app/rewrite.py` | `UserData` 重写 |
 | `app/store.py` | 本地进度库（SQLite + WAL） |
 | `app/native.py` | 写 `zvideo_playlist` / `zvideo_list` |
+| `app/notify.py` | Webhook 告警（钉钉/企业微信/飞书） |
+| `app/logbuffer.py` | 面板实时日志的内存环形缓冲 |
 | `app/web.py` / `app/web_ui.py` | 控制台与指标 |
 | `app/redact.py` | 日志脱敏 |
 | `docs/protocol-notes.md` | 协议探测与实测记录 |
@@ -302,4 +318,3 @@ uvicorn app.main:app --host 0.0.0.0 --port 8022
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。
-

@@ -10,6 +10,17 @@ import pytest
 CLASSIFICATION = "484e30ab-18be-4c7a-a6dd-e7105cad7e48"
 
 
+def _recent(client: httpx.Client, n: int = 5) -> list[dict]:
+    """调试端点需要管理员会话：首次设置密码后即可读。"""
+    setup = client.post(
+        "/admin/api/setup", json={"password": "secret123"}, headers={"X-Requested-With": "fetch"}
+    )
+    assert setup.status_code == 200
+    recent = client.get("/debug/recent", params={"n": n})
+    assert recent.status_code == 200
+    return recent.json()["events"]
+
+
 def test_healthz(client: httpx.Client) -> None:
     r = client.get("/healthz")
     assert r.status_code == 200
@@ -71,16 +82,14 @@ def test_progress_post_recorded_and_redacted(client: httpx.Client) -> None:
     )
     assert r.status_code == 204
 
-    recent = client.get("/debug/recent", params={"n": 5})
-    assert recent.status_code == 200
-    entries = recent.json()["events"]
+    entries = _recent(client)
     assert entries, "进度上报必须出现在 /debug/recent 里"
     first = entries[0]
     assert first["path"] == "/Sessions/Playing/Progress"
     assert first["item_id"] == "i1"
     assert first["position_ticks"] == 6000000000
     assert first["has_position_ticks"] is True
-    assert token not in recent.text
+    assert token not in str(entries)
 
 
 def test_token_not_in_logs(client: httpx.Client, caplog: pytest.LogCaptureFixture) -> None:
@@ -191,7 +200,7 @@ def test_emby_prefixed_progress_recorded_even_if_upstream_rejects(client: httpx.
         headers={"X-Emby-Token": "emby-token-value", "Content-Type": "application/json"},
     )
     assert r.status_code == 400  # 上游 400 必须原样回传，不伪造成功
-    entry = client.get("/debug/recent", params={"n": 1}).json()["events"][0]
+    entry = _recent(client, 1)[0]
     assert entry["path"] == "/emby/Sessions/Playing/Progress"
     assert entry["position_ticks"] == 6000000000
     assert entry["has_position_ticks"] is True

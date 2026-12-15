@@ -28,6 +28,9 @@ class LocalProgress:
     position_ticks: int
     updated_at: float
     played: bool = False
+    # 最近一次原生写入是否成功。未成功（或原生写入关闭）时本地记录是唯一副本，
+    # 不能因为上游为空就按“极影视删了”清掉。
+    native_ok: bool = False
 
 
 def parse_iso8601(value: Any) -> float | None:
@@ -85,10 +88,14 @@ def merge_user_data(
     *,
     now: float | None = None,
     grace: float = 15.0,
-) -> tuple[dict[str, Any], bool]:
+    can_clear: bool = True,
+) -> tuple[dict[str, Any], bool, bool]:
     """以极影视为准：上游没记录且本地记录也旧了，就认为上游被清空。
 
-    返回（合并后的条目, 是否需要清掉本地记录）。
+    返回（合并后的条目, 是否需要清掉本地记录, 上游是否覆盖了本地）。
+
+    本地记录最近一次原生写入失败（native_ok=False）或原生写入被关闭
+    （can_clear=False）时，上游为空不代表用户删了记录，本地记录必须保留并继续提供。
     """
     if local is None:
         return item, False, False
@@ -102,9 +109,12 @@ def merge_user_data(
             and not isinstance(upstream_position, bool)
             and abs(upstream_position - local.position_ticks) >= 10_000_000
         )
+        # 已看后上游通常返回 Played=True、位置 0；这是正常状态，不算“覆盖本地”。
+        if overridden and user_data.get("Played") is True and upstream_position in (0, None):
+            overridden = False
         return item, False, overridden
     current = time.time() if now is None else now
-    if current - local.updated_at > grace:
+    if can_clear and local.native_ok and current - local.updated_at > grace:
         # 上游明确没有这条记录，本地又早已写入 → 用户在极影视里清掉了，跟着清
         return item, True, False
 
@@ -127,11 +137,21 @@ def rewrite_payload(
     now: float | None = None,
     grace: float = 15.0,
     on_clear: Callable[[str], None] | None = None,
-    on_override: Callable[[str], None] | None = None,
+    on_override: Callable[[str, Any], None] | None = None,
     cover_tag: str | None = None,
+    can_clear: bool = True,
 ) -> Any:
     """递归重写所有带 Id + UserData 的条目；其余字段原样保留。"""
-    return _walk(payload, resolver, time.time() if now is None else now, grace, on_clear, on_override, cover_tag)
+    return _walk(
+        payload,
+        resolver,
+        time.time() if now is None else now,
+        grace,
+        on_clear,
+        on_override,
+        cover_tag,
+        can_clear,
+    )
 
 
 def collect_runtimes(payload: Any) -> dict[str, int]:
@@ -160,26 +180,33 @@ def _walk(
     now: float,
     grace: float,
     on_clear: Callable[[str], None] | None,
-    on_override: Callable[[str], None] | None = None,
+    on_override: Callable[[str, Any], None] | None = None,
     cover_tag: str | None = None,
+    can_clear: bool = True,
 ) -> Any:
     if isinstance(node, dict):
         item_id = node.get("Id")
         if isinstance(item_id, str) and isinstance(node.get("UserData"), dict):
-            merged, cleared, overridden = merge_user_data(node, resolver(item_id), now=now, grace=grace)
+            merged, cleared, overridden = merge_user_data(
+                node, resolver(item_id), now=now, grace=grace, can_clear=can_clear
+            )
             if cleared and on_clear is not None:
                 on_clear(item_id)
             if overridden and on_override is not None:
-                on_override(item_id)
+                user_data = merged.get("UserData") if isinstance(merged, dict) else None
+                upstream_position = user_data.get("PlaybackPositionTicks") if isinstance(user_data, dict) else None
+                on_override(item_id, upstream_position)
             node = merged
         if cover_tag is not None:
             node = _ensure_collection_cover(node, cover_tag)
         return {
-            key: _walk(value, resolver, now, grace, on_clear, on_override, cover_tag)
+            key: _walk(value, resolver, now, grace, on_clear, on_override, cover_tag, can_clear)
             for key, value in node.items()
         }
     if isinstance(node, list):
-        return [_walk(entry, resolver, now, grace, on_clear, on_override, cover_tag) for entry in node]
+        return [
+            _walk(entry, resolver, now, grace, on_clear, on_override, cover_tag, can_clear) for entry in node
+        ]
     return node
 
 

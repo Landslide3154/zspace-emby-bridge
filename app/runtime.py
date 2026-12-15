@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass, replace
 
 from .config import Settings
@@ -22,6 +23,7 @@ class Options:
     log_level: str = "INFO"
     upstream_url: str = ""
     allowed_ips: str = ""
+    webhook_url: str = ""
 
 
 class RuntimeConfig:
@@ -30,7 +32,8 @@ class RuntimeConfig:
     def __init__(self, store: ProgressStore, settings: Settings) -> None:
         self._store = store
         self._defaults = Options(
-            native_enabled=settings.native_mode != "off",
+            native_enabled=settings.native_mode != "off"
+            and bool(settings.native_user or settings.native_user_map),
             played_threshold=settings.played_threshold,
             native_min_interval=settings.native_min_interval,
             sync_grace_seconds=settings.sync_grace_seconds,
@@ -39,6 +42,7 @@ class RuntimeConfig:
             log_level=settings.log_level,
             upstream_url=settings.upstream_url,
             allowed_ips=settings.allowed_ips,
+            webhook_url=settings.webhook_url,
         )
         self._options = self._defaults
         self.reload()
@@ -46,6 +50,11 @@ class RuntimeConfig:
     @property
     def options(self) -> Options:
         return self._options
+
+    @property
+    def defaults(self) -> Options:
+        """环境变量给出的默认值（面板重置后生效的值）。"""
+        return self._defaults
 
     def reload(self) -> None:
         stored = self._store.get_settings()
@@ -78,6 +87,10 @@ class RuntimeConfig:
                 options = replace(options, upstream_url=value.rstrip("/"))
         if "allowed_ips" in stored:
             options = replace(options, allowed_ips=_as_str(stored["allowed_ips"], options.allowed_ips))
+        if "webhook_url" in stored:
+            value = _as_str(stored["webhook_url"], options.webhook_url)
+            if not value or value.startswith(("http://", "https://")):
+                options = replace(options, webhook_url=value)
         self._options = options
         logging.getLogger("bridge").setLevel(options.log_level)
 
@@ -85,7 +98,7 @@ class RuntimeConfig:
         """清掉面板里的覆盖值，回到环境变量默认。"""
         keys = ["native_enabled", "played_threshold", "native_min_interval",
                 "sync_grace_seconds", "sync_stream_prefs", "collection_cover", "log_level",
-                "upstream_url", "allowed_ips"]
+                "upstream_url", "allowed_ips", "webhook_url"]
         self._store.delete_settings(keys)
         self._options = self._defaults
         logging.getLogger("bridge").setLevel(self._options.log_level)
@@ -94,26 +107,26 @@ class RuntimeConfig:
     def update(self, **changes: object) -> Options:
         options = self._options
         if "native_enabled" in changes:
-            options = replace(options, native_enabled=bool(changes["native_enabled"]))
+            options = replace(options, native_enabled=_bool_value(changes["native_enabled"], "原生进度写入"))
         if "played_threshold" in changes:
-            threshold = float(changes["played_threshold"])  # type: ignore[arg-type]
+            threshold = _number_value(changes["played_threshold"], "已看阈值")
             if not 0.0 <= threshold <= 1.0:
                 raise ValueError("已看阈值必须在 0 到 1 之间")
             options = replace(options, played_threshold=threshold)
         if "native_min_interval" in changes:
-            interval = float(changes["native_min_interval"])  # type: ignore[arg-type]
+            interval = _number_value(changes["native_min_interval"], "写库最小间隔")
             if interval < 0:
                 raise ValueError("写入间隔不能为负")
             options = replace(options, native_min_interval=interval)
         if "sync_grace_seconds" in changes:
-            grace = float(changes["sync_grace_seconds"])  # type: ignore[arg-type]
+            grace = _number_value(changes["sync_grace_seconds"], "同步宽限期")
             if grace < 0:
                 raise ValueError("同步宽限期不能为负")
             options = replace(options, sync_grace_seconds=grace)
         if "sync_stream_prefs" in changes:
-            options = replace(options, sync_stream_prefs=bool(changes["sync_stream_prefs"]))
+            options = replace(options, sync_stream_prefs=_bool_value(changes["sync_stream_prefs"], "音轨/字幕同步"))
         if "collection_cover" in changes:
-            options = replace(options, collection_cover=bool(changes["collection_cover"]))
+            options = replace(options, collection_cover=_bool_value(changes["collection_cover"], "合集封面兜底"))
         if "log_level" in changes:
             level = str(changes["log_level"]).upper()
             if level not in LOG_LEVELS:
@@ -125,7 +138,15 @@ class RuntimeConfig:
                 raise ValueError("上游地址必须以 http:// 或 https:// 开头")
             options = replace(options, upstream_url=url)
         if "allowed_ips" in changes:
-            options = replace(options, allowed_ips=str(changes["allowed_ips"]).strip())
+            raw_ips = changes["allowed_ips"]
+            if not isinstance(raw_ips, str):
+                raise ValueError("白名单必须是字符串（逗号分隔的 IP 或 CIDR）")
+            options = replace(options, allowed_ips=raw_ips.strip())
+        if "webhook_url" in changes:
+            url = str(changes["webhook_url"] or "").strip()
+            if url and not url.startswith(("http://", "https://")):
+                raise ValueError("Webhook 地址必须以 http:// 或 https:// 开头")
+            options = replace(options, webhook_url=url)
 
         self._store.put_settings({key: json.dumps(value) for key, value in _as_dict(options).items()})
         self._options = options
@@ -144,6 +165,7 @@ def _as_dict(options: Options) -> dict[str, object]:
         "log_level": options.log_level,
         "upstream_url": options.upstream_url,
         "allowed_ips": options.allowed_ips,
+        "webhook_url": options.webhook_url,
     }
 
 
@@ -168,4 +190,30 @@ def _as_float(raw: str, default: float) -> float:
         value = json.loads(raw)
     except json.JSONDecodeError:
         return default
-    return float(value) if isinstance(value, (int, float)) else default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return default
+    return float(value)
+
+
+def _bool_value(value: object, label: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "1", "on", "yes"}:
+            return True
+        if lowered in {"false", "0", "off", "no"}:
+            return False
+    raise ValueError(f"{label} 必须是布尔值")
+
+
+def _number_value(value: object, label: str) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{label} 必须是数字")
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} 必须是数字") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} 必须是有限数字")
+    return number
